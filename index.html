@@ -81,7 +81,7 @@ async function boot() {
   if (!session) return showAuth();
 
   const { data: prof, error } = await sb.from('profiles').select('*').eq('id', session.user.id).single();
-  if (error || !prof) return showMsg('Your account is not set up yet. Please contact the GymFlow admin.');
+  if (error || !prof) return showMsg('Profile error: ' + (error?.message || 'no profile row found') + ' | Logged in as: ' + session.user.email + ' | User ID: ' + session.user.id);
   P = prof;
 
   if (P.role === 'super_admin') return showShell();
