@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#4f46e5">
+<title>GymFlow</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+  body { background: #f1f5f9; -webkit-tap-highlight-color: transparent; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
+</style>
+</head>
+<body class="font-sans text-slate-800 antialiased">
+<div id="app" class="mx-auto min-h-screen max-w-md pb-28"></div>
+<nav id="nav" class="hidden"></nav>
+
+<script>
+// ============ STEP 1: PASTE YOUR SUPABASE VALUES HERE ============
+const SUPABASE_URL = 'PASTE_PROJECT_URL_HERE';
+const SUPABASE_ANON_KEY = 'PASTE_PUBLISHABLE_KEY_HERE';
+// =================================================================
+
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const $ = s => document.querySelector(s);
+
+// ---------- design tokens ----------
+const CARD = 'rounded-2xl bg-white p-4 shadow-sm ring-1 ring-slate-200/70';
+const INP = 'w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500';
+const BTN = 'w-full rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-indigo-700 active:scale-[.99]';
+const BTN_GHOST = 'rounded-xl bg-slate-100 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200';
+const BTN_GREEN = 'rounded-xl bg-emerald-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700';
+const BTN_DANGER = 'rounded-xl bg-rose-50 px-3 py-2 text-sm font-medium text-rose-600 hover:bg-rose-100';
+const LABEL = 'mb-1 block text-xs font-medium text-slate-600';
+const H2 = 'mb-3 text-base font-semibold text-slate-900';
+
+// ---------- state ----------
+let P = null;
+let GYM = null;
+let TAB = 'home';
+let MEMBERS = [];
+let PLANS = [];
+let authMode = 'login';
+
+// ---------- helpers ----------
+function todayStr() {
+  const d = new Date();
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 10);
+}
+function shift(str, { days = 0, months = 0 } = {}) {
+  const d = new Date(str + 'T00:00:00');
+  d.setMonth(d.getMonth() + months);
+  d.setDate(d.getDate() + days);
+  d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  return d.toISOString().slice(0, 10);
+}
+function left(exp) {
+  return Math.round((new Date(exp + 'T00:00:00') - new Date(todayStr() + 'T00:00:00')) / 864e5);
+}
+function fmtDate(s) {
+  return new Date(s + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function initials(name) {
+  return esc(String(name || '?').split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase());
+}
+function money(n) { return '₹' + Number(n || 0).toLocaleString('en-IN'); }
+function waLink(phone, msg) {
+  let p = String(phone).replace(/\D/g, '');
+  if (p.length === 10) p = '91' + p;
+  return `https://wa.me/${p}?text=${encodeURIComponent(msg)}`;
+}
+function toast(msg) {
+  const t = document.createElement('div');
+  t.className = 'fixed left-1/2 top-5 z-50 -translate-x-1/2 rounded-full bg-slate-900 px-5 py-2.5 text-sm text-white shadow-lg';
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2500);
+}
+function statusOf(m) {
+  if (!m.expiry_date || left(m.expiry_date) < 0) return ['Expired', 'bg-rose-50 text-rose-700 ring-rose-200'];
+  if (left(m.expiry_date) <= 7) return ['Expiring soon', 'bg-amber-50 text-amber-700 ring-amber-200'];
+  return ['Active', 'bg-emerald-50 text-emerald-700 ring-emerald-200'];
+}
+function badge(text, classes) {
+  return `<span class="inline-flex items-center rounded-full px-2.5 py-1 text-xs font-medium ring-1 ${classes}">${text}</span>`;
+}
+function stat(label, value, accent = 'text-slate-900') {
+  return `<div class="${CARD}">
+    <p class="text-xs font-medium text-slate-500">${label}</p>
+    <p class="mt-1 text-2xl font-bold tracking-tight ${accent}">${value}</p>
+  </div>`;
+}
+function empty(text) {
+  return `<div class="rounded-2xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">${text}</div>`;
+}
+async function get(builder) {
+  const r = await builder;
+  if (r.error) throw r.error;
+  return r.data;
+}
+function V(html) { $('#view').innerHTML = html; }
+function hideNav() { $('#nav').className = 'hidden'; $('#nav').innerHTML = ''; }
+
+// ---------- start ----------
+async function boot() {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) return showAuth();
+
+  const { data: prof, error } = await sb.from('profiles').select('*').eq('id', session.user.id).single();
+  if (error || !prof) return showMsg('Your account is not set up yet.', error?.message || '');
+  P = prof;
+
+  if (P.role === 'super_admin') return showShell();
+  if (!P.gym_id) return showMsg('Your account is waiting for approval. Ask the admin to link your gym, then reopen this app.');
+
+  const { data: g, error: ge } = await sb.from('gyms').select('*').eq('id', P.gym_id).single();
+  if (ge || !g) return showMsg('Your gym could not be loaded.', ge?.message || '');
+  GYM = g;
+  showShell();
+}
+
+function showMsg(text, detail = '') {
+  hideNav();
+  $('#app').innerHTML = `
+    <div class="flex min-h-screen items-center justify-center p-6">
+      <div class="${CARD} w-full text-center">
+        <div class="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-amber-50 text-2xl">⏳</div>
+        <p class="font-medium text-slate-800">${esc(text)}</p>
+        ${detail ? `<p class="mt-2 break-words text-xs text-slate-400">${esc(detail)}</p>` : ''}
+        <button onclick="logout()" class="${BTN} mt-5">Logout</button>
+      </div>
+    </div>`;
+}
+
+// ---------- login / signup ----------
+function showAuth() {
+  hideNav();
+  const isLogin = authMode === 'login';
+  $('#app').className = 'mx-auto min-h-screen max-w-md';
+  $('#app').innerHTML = `
+    <div class="flex min-h-screen flex-col justify-center bg-gradient-to-br from-indigo-600 via-violet-600 to-fuchsia-600 px-5 py-12">
+      <div class="mb-8 text-center text-white">
+        <div class="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-2xl bg-white/15 text-3xl backdrop-blur">💪</div>
+        <h1 class="text-3xl font-bold tracking-tight">GymFlow</h1>
+        <p class="mt-1 text-sm text-indigo-100">Members, payments and renewals in one place</p>
+      </div>
+      <form id="authForm" class="${CARD} space-y-4 !p-6">
+        <div>
+          <h2 class="text-lg font-semibold text-slate-900">${isLogin ? 'Welcome back' : 'Create owner account'}</h2>
+          <p class="text-sm text-slate-500">${isLogin ? 'Sign in to manage your gym.' : 'Sign up to get your gym set up.'}</p>
+        </div>
+        <div>
+          <label class="${LABEL}">Email</label>
+          <input id="em" type="email" required placeholder="you@example.com" class="${INP}">
+        </div>
+        <div>
+          <label class="${LABEL}">Password</label>
+          <input id="pw" type="password" required minlength="6" placeholder="At least 6 characters" class="${INP}">
+        </div>
+        <button class="${BTN}">${isLogin ? 'Sign in' : 'Create account'}</button>
+        <button type="button" id="toggle" class="w-full py-2 text-sm font-medium text-indigo-600 hover:text-indigo-700">
+          ${isLogin ? 'New gym owner? Create an account' : 'Already have an account? Sign in'}
+        </button>
+      </form>
+    </div>`;
+
+  $('#toggle').onclick = () => { authMode = isLogin ? 'signup' : 'login'; showAuth(); };
+  $('#authForm').onsubmit = async e => {
+    e.preventDefault();
+    const email = $('#em').value.trim();
+    const password = $('#pw').value;
+    if (isLogin) {
+      const { error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) return toast(error.message);
+    } else {
+      const { data, error } = await sb.auth.signUp({ email, password });
+      if (error) return toast(error.message);
+      if (!data.session) return toast('Account created. Now sign in.');
+    }
+    boot();
+  };
+}
+
+async function logout() {
+  await sb.auth.signOut();
+  location.reload();
+}
+
+// ---------- shell ----------
+const OWNER_TABS = [
+  ['home', 'Home'],
+  ['members', 'Members'],
+  ['remind', 'Reminders'],
+  ['pay', 'Payments'],
+  ['att', 'Attendance'],
+  ['plans', 'Plans']
+];
+const ADMIN_TABS = [['admin', 'Gyms']];
+
+function showShell() {
+  $('#app').className = 'mx-auto min-h-screen max-w-md pb-28';
+  const tabs = P.role === 'super_admin' ? ADMIN_TABS : OWNER_TABS;
+  if (!tabs.some(t => t[0] === TAB)) TAB = tabs[0][0];
+  const nav = $('#nav');
+  nav.className = 'fixed inset-x-0 bottom-0 z-40 mx-auto flex max-w-md justify-around border-t border-slate-200 bg-white/90 px-2 py-2 backdrop-blur';
+  nav.innerHTML = tabs.map(([k, l]) => `
+    <button onclick="go('${k}')" class="flex-1 rounded-xl py-2 text-xs transition ${TAB === k ? 'bg-indigo-50 font-semibold text-indigo-600' : 'text-slate-500 hover:text-slate-800'}">${l}</button>`).join('');
+  render();
+}
+function go(t) { TAB = t; showShell(); }
+
+function header() {
+  return `
+    <header class="rounded-b-3xl bg-gradient-to-br from-indigo-600 to-violet-600 px-5 pb-12 pt-6 text-white shadow-lg">
+      <div class="flex items-center justify-between">
+        <div>
+          <p class="text-[11px] font-semibold uppercase tracking-widest text-indigo-200">GymFlow</p>
+          <h1 class="text-xl font-bold tracking-tight">${esc(GYM?.name || 'Admin Panel')}</h1>
+        </div>
+        <button onclick="logout()" class="rounded-full bg-white/15 px-3 py-1.5 text-xs font-medium backdrop-blur hover:bg-white/25">Logout</button>
+      </div>
+    </header>`;
+}
+
+const VIEWS = {
+  home: viewHome, members: viewMembers, remind: viewRemind,
+  pay: viewPay, att: viewAtt, plans: viewPlans, admin: viewAdmin
+};
+
+async function render() {
+  $('#app').innerHTML = header() + '<main id="view" class="-mt-7 space-y-4 px-4">Loading...</main>';
+  try {
+    await VIEWS[TAB]();
+  } catch (e) {
+    V(`<div class="${CARD} text-sm text-rose-600">Error: ${esc(e.message)}</div>`);
+  }
+}
+
+// ---------- monthly bar chart (used on Home and Payments) ----------
+function barChart(byMonth) {
+  const keys = [];
+  for (let i = 5; i >= 0; i--) keys.push(shift(todayStr().slice(0, 8) + '01', { months: -i }).slice(0, 7));
+  const vals = keys.map(k => byMonth[k] || 0);
+  const max = Math.max(...vals, 1);
+  return `
+    <div class="flex h-40 items-end gap-2">
+      ${keys.map((k, i) => {
+        const label = new Date(k + '-01T00:00:00').toLocaleDateString('en-IN', { month: 'short' });
+        const h = Math.max((vals[i] / max) * 100, vals[i] ? 6 : 2);
+        return `<div class="flex h-full flex-1 flex-col items-center justify-end gap-1">
+          <div class="text-[10px] font-medium text-slate-500">${vals[i] ? money(vals[i]) : ''}</div>
+          <div class="w-full rounded-t-lg bg-gradient-to-t from-indigo-600 to-violet-400" style="height:${h}%"></div>
+          <div class="text-[11px] text-slate-500">${label}</div>
+        </div>`;
+      }).join('')}
+    </div>`;
+}
+
+// ---------- 1. DASHBOARD ----------
+async function viewHome() {
+  const monthStart = todayStr().slice(0, 8) + '01';
+  const sixMonthsAgo = shift(monthStart, { months: -5 });
+  const [mem, pays, att] = await Promise.all([
+    get(sb.from('members').select('expiry_date')),
+    get(sb.from('payments').select('amount,paid_on').gte('paid_on', sixMonthsAgo)),
+    get(sb.from('attendance').select('id').eq('attend_date', todayStr()))
+  ]);
+
+  const active = mem.filter(m => m.expiry_date && left(m.expiry_date) >= 0).length;
+  const expired = mem.length - active;
+  const dueSoon = mem.filter(m => m.expiry_date && left(m.expiry_date) >= 0 && left(m.expiry_date) <= 7).length;
+
+  const byMonth = {};
+  pays.forEach(p => {
+    const k = p.paid_on.slice(0, 7);
+    byMonth[k] = (byMonth[k] || 0) + Number(p.amount);
+  });
+  const collected = byMonth[todayStr().slice(0, 7)] || 0;
+
+  V(`
+    <div class="grid grid-cols-2 gap-3">
+      ${stat('Total members', mem.length)}
+      ${stat('Active', active, 'text-emerald-600')}
+      ${stat('Expired', expired, 'text-rose-600')}
+      ${stat('Renewals in 7 days', dueSoon, 'text-amber-600')}
+    </div>
+
+    <div class="${CARD}">
+      <p class="text-xs font-medium text-slate-500">Collected this month</p>
+      <p class="mt-1 text-3xl font-bold tracking-tight text-indigo-600">${money(collected)}</p>
+      <p class="mt-1 text-xs text-slate-500">Pending payments (expired, not renewed): <span class="font-semibold text-rose-600">${expired}</span></p>
+      <p class="mt-1 text-xs text-slate-500">Present today: <span class="font-semibold text-indigo-600">${att.length}</span></p>
+    </div>
+
+    <div class="${CARD}">
+      <h2 class="${H2}">Monthly collections</h2>
+      ${barChart(byMonth)}
+    </div>
+  `);
+}
+
+// ---------- 2. MEMBERS ----------
+async function viewMembers() {
+  MEMBERS = await get(sb.from('members').select('*, plans(name)').order('name'));
+  PLANS = await get(sb.from('plans').select('*').order('months'));
+
+  const planOpts = PLANS.map(p => `<option value="${p.id}">${esc(p.name)} · ${money(p.price)}</option>`).join('');
+  const addForm = PLANS.length === 0
+    ? `<div class="${CARD} border-amber-200 bg-amber-50 text-sm text-amber-800">Add your plans first in the <b>Plans</b> tab.</div>`
+    : `<details class="${CARD}" open>
+         <summary class="cursor-pointer list-none text-base font-semibold text-slate-900">+ Add member</summary>
+         <form onsubmit="addMember(event)" class="mt-4 space-y-3">
+           <div><label class="${LABEL}">Full name</label><input name="name" required placeholder="e.g. Rahul Sharma" class="${INP}"></div>
+           <div><label class="${LABEL}">Phone number</label><input name="phone" required inputmode="tel" placeholder="10-digit mobile number" class="${INP}"></div>
+           <div><label class="${LABEL}">Plan</label><select name="plan" required class="${INP}">${planOpts}</select></div>
+           <div><label class="${LABEL}">Joining date</label><input name="joined" type="date" value="${todayStr()}" required class="${INP}"></div>
+           <div><label class="${LABEL}">Amount paid now (₹)</label><input name="paid" type="number" min="0" placeholder="0" class="${INP}"></div>
+           <button class="${BTN}">Save member</button>
+         </form>
+       </details>`;
+
+  V(`${addForm}
+     <input id="q" oninput="drawList()" placeholder="Search by name or phone" class="${INP}">
+     <div id="list" class="space-y-3"></div>`);
+  drawList();
+}
+
+function drawList() {
+  const term = ($('#q')?.value || '').toLowerCase();
+  const rows = MEMBERS.filter(m => (m.name + ' ' + m.phone).toLowerCase().includes(term));
+  $('#list').innerHTML = rows.map(m => {
+    const [s, c] = statusOf(m);
+    return `
+      <div class="${CARD}">
+        <div class="flex items-start gap-3">
+          <div class="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full bg-indigo-100 text-sm font-semibold text-indigo-700">${initials(m.name)}</div>
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center justify-between gap-2">
+              <p class="truncate font-semibold text-slate-900">${esc(m.name)}</p>
+              ${badge(s, c)}
+            </div>
+            <p class="truncate text-xs text-slate-500">${esc(m.phone)} · ${esc(m.plans?.name || 'No plan')}</p>
+            <p class="text-xs text-slate-500">Expires ${m.expiry_date ? fmtDate(m.expiry_date) : '-'}</p>
+          </div>
+        </div>
+        <div class="mt-3 flex gap-2">
+          <button onclick="renew('${m.id}')" class="${BTN_GREEN} flex-1">Renew / record payment</button>
+          <button onclick="delMember('${m.id}')" class="${BTN_DANGER}">Delete</button>
+        </div>
+      </div>`;
+  }).join('') || empty('No members found.');
+}
+
+async function addMember(e) {
+  e.preventDefault();
+  const f = e.target;
+  const plan = PLANS.find(p => p.id === f.plan.value);
+  if (!plan) return toast('Choose a plan');
+  const joined = f.joined.value;
+  const expiry = shift(joined, { months: plan.months });
+
+  const { data: m, error } = await sb.from('members').insert({
+    gym_id: GYM.id,
+    name: f.name.value.trim(),
+    phone: f.phone.value.trim(),
+    joined_on: joined,
+    plan_id: plan.id,
+    expiry_date: expiry
+  }).select().single();
+  if (error) return toast(error.message);
+
+  const paid = Number(f.paid.value || 0);
+  if (paid > 0) {
+    await sb.from('payments').insert({ gym_id: GYM.id, member_id: m.id, amount: paid, paid_on: joined, method: 'Cash' });
+  }
+  toast('Member saved');
+  render();
+}
+
+async function renew(id) {
+  const m = MEMBERS.find(x => x.id === id);
+  const plan = PLANS.find(p => p.id === m.plan_id) || PLANS[0];
+  if (!plan) return toast('Add a plan first');
+
+  const amt = prompt(`Amount paid for ${plan.name} (₹)`, plan.price);
+  if (amt === null) return;
+
+  const base = m.expiry_date && left(m.expiry_date) >= 0 ? m.expiry_date : todayStr();
+  const newExp = shift(base, { months: plan.months });
+
+  let r = await sb.from('payments').insert({
+    gym_id: GYM.id, member_id: id, amount: Number(amt) || 0, paid_on: todayStr(), method: 'Cash'
+  });
+  if (r.error) return toast(r.error.message);
+
+  r = await sb.from('members').update({ expiry_date: newExp, plan_id: plan.id }).eq('id', id);
+  if (r.error) return toast(r.error.message);
+
+  toast('Renewed till ' + fmtDate(newExp));
+  render();
+}
+
+async function delMember(id) {
+  if (!confirm('Delete this member and all their records? This cannot be undone.')) return;
+  const { error } = await sb.from('members').delete().eq('id', id);
+  if (error) return toast(error.message);
+  toast('Member deleted');
+  render();
+}
+
+// ---------- 3. REMINDERS ----------
+async function viewRemind() {
+  const mem = await get(sb.from('members').select('id,name,phone,expiry_date').order('expiry_date'));
+  const groups = { seven: [], three: [], one: [] };
+  mem.forEach(m => {
+    if (!m.expiry_date) return;
+    const d = left(m.expiry_date);
+    if (d >= 4 && d <= 7) groups.seven.push({ ...m, d });
+    else if (d >= 2 && d <= 3) groups.three.push({ ...m, d });
+    else if (d >= 0 && d <= 1) groups.one.push({ ...m, d });
+  });
+
+  const section = (title, tone, list) => `
+    <div class="${CARD}">
+      <div class="mb-3 flex items-center justify-between">
+        <h2 class="text-base font-semibold text-slate-900">${title}</h2>
+        ${badge(list.length, tone)}
+      </div>
+      <div class="divide-y divide-slate-100">
+      ${list.map(m => {
+        const when = m.d === 0 ? 'today' : `in ${m.d} day${m.d > 1 ? 's' : ''}`;
+        const msg = `Hi ${m.name}, this is ${GYM.name}. Your membership expires on ${fmtDate(m.expiry_date)} (${when}). Please renew to keep your training going. Thank you!`;
+        return `<div class="flex items-center justify-between gap-3 py-3">
+          <div class="min-w-0">
+            <p class="truncate text-sm font-medium text-slate-900">${esc(m.name)}</p>
+            <p class="text-xs text-slate-500">${esc(m.phone)} · ${when}</p>
+          </div>
+          <a target="_blank" href="${waLink(m.phone, msg)}" class="${BTN_GREEN} whitespace-nowrap">WhatsApp</a>
+        </div>`;
+      }).join('') || '<p class="py-2 text-sm text-slate-500">Nobody in this group.</p>'}
+      </div>
+    </div>`;
+
+  V(`
+    <div class="${CARD} text-sm text-slate-600">
+      Members whose memberships end soon appear here. Tap <b>WhatsApp</b> to open a ready-made reminder, then press Send.
+    </div>
+    ${section('Expiring today or tomorrow', 'bg-rose-50 text-rose-700 ring-1 ring-rose-200', groups.one)}
+    ${section('Expiring in 3 days', 'bg-amber-50 text-amber-700 ring-1 ring-amber-200', groups.three)}
+    ${section('Expiring in 7 days', 'bg-sky-50 text-sky-700 ring-1 ring-sky-200', groups.seven)}
+  `);
+}
+
+// ---------- 4. PAYMENTS ----------
+async function viewPay() {
+  const [pays, mem] = await Promise.all([
+    get(sb.from('payments').select('amount,paid_on,members(name)').order('paid_on', { ascending: false }).limit(300)),
+    get(sb.from('members').select('name,phone,expiry_date').order('name'))
+  ]);
+
+  const byMonth = {};
+  pays.forEach(p => {
+    const k = p.paid_on.slice(0, 7);
+    byMonth[k] = (byMonth[k] || 0) + Number(p.amount);
+  });
+  const thisMonth = byMonth[todayStr().slice(0, 7)] || 0;
+  const unpaid = mem.filter(m => !m.expiry_date || left(m.expiry_date) < 0);
+
+  const unpaidRows = unpaid.map(m => {
+    const msg = `Hi ${m.name}, your membership at ${GYM.name} has expired. Please renew soon. Thank you!`;
+    return `<div class="flex items-center justify-between gap-3 py-3">
+      <div class="min-w-0"><p class="truncate text-sm font-medium text-slate-900">${esc(m.name)}</p><p class="text-xs text-slate-500">${esc(m.phone)}</p></div>
+      <a target="_blank" href="${waLink(m.phone, msg)}" class="${BTN_GREEN}">WhatsApp</a>
+    </div>`;
+  }).join('');
+
+  V(`
+    <div class="${CARD}">
+      <p class="text-xs font-medium text-slate-500">Collected this month</p>
+      <p class="mt-1 text-3xl font-bold tracking-tight text-emerald-600">${money(thisMonth)}</p>
+    </div>
+
+    <div class="${CARD}">
+      <h2 class="${H2}">Monthly collections</h2>
+      ${barChart(byMonth)}
+    </div>
+
+    <div class="${CARD}">
+      <div class="mb-1 flex items-center justify-between">
+        <h2 class="text-base font-semibold text-slate-900">Unpaid / expired</h2>
+        ${badge(unpaid.length, 'bg-rose-50 text-rose-700 ring-rose-200')}
+      </div>
+      <div class="divide-y divide-slate-100">${unpaidRows || '<p class="py-2 text-sm text-slate-500">Everyone is paid up.</p>'}</div>
+    </div>
+
+    <div class="${CARD}">
+      <h2 class="${H2}">Recent payments</h2>
+      <div class="divide-y divide-slate-100">
+        ${pays.slice(0, 30).map(p => `
+          <div class="flex items-center justify-between py-3 text-sm">
+            <div><p class="font-medium text-slate-900">${esc(p.members?.name || 'Deleted member')}</p><p class="text-xs text-slate-500">${fmtDate(p.paid_on)}</p></div>
+            <p class="font-semibold text-slate-900">${money(p.amount)}</p>
+          </div>`).join('') || '<p class="py-2 text-sm text-slate-500">No payments yet.</p>'}
+      </div>
+    </div>`);
+}
+
+// ---------- 5. ATTENDANCE ----------
+async function viewAtt() {
+  const [mem, att] = await Promise.all([
+    get(sb.from('members').select('id,name,expiry_date').order('name')),
+    get(sb.from('attendance').select('member_id').eq('attend_date', todayStr()))
+  ]);
+  const present = new Set(att.map(a => a.member_id));
+  const active = mem.filter(m => m.expiry_date && left(m.expiry_date) >= 0);
+
+  V(`
+    <div class="${CARD} flex items-center justify-between">
+      <div>
+        <p class="text-xs font-medium text-slate-500">Today · ${fmtDate(todayStr())}</p>
+        <p class="mt-1 text-2xl font-bold text-indigo-600">${present.size} present</p>
+      </div>
+      <div class="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-xl">✅</div>
+    </div>
+    <div class="space-y-3">
+    ${active.map(m => {
+      const here = present.has(m.id);
+      return `<div class="${CARD} flex items-center justify-between gap-3 !py-3">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-700">${initials(m.name)}</div>
+          <p class="truncate text-sm font-medium text-slate-900">${esc(m.name)}</p>
+        </div>
+        <button onclick="mark('${m.id}', ${here})" class="rounded-xl px-3 py-2 text-sm font-semibold transition ${here ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}">
+          ${here ? 'Present ✓' : 'Mark present'}</button>
+      </div>`;
+    }).join('') || empty('No active members.')}
+    </div>`);
+}
+
+async function mark(id, wasPresent) {
+  if (wasPresent) {
+    const { error } = await sb.from('attendance').delete().eq('member_id', id).eq('attend_date', todayStr());
+    if (error) return toast(error.message);
+  } else {
+    const { error } = await sb.from('attendance').insert({ gym_id: GYM.id, member_id: id, attend_date: todayStr() });
+    if (error && !String(error.message).includes('duplicate')) return toast(error.message);
+  }
+  render();
+}
+
+// ---------- 6. PLANS ----------
+async function viewPlans() {
+  PLANS = await get(sb.from('plans').select('*').order('months'));
+  V(`
+    <form onsubmit="addPlan(event)" class="${CARD} space-y-3">
+      <h2 class="${H2} !mb-0">Add a plan</h2>
+      <div><label class="${LABEL}">Plan name</label><input name="name" required placeholder="e.g. Monthly" class="${INP}"></div>
+      <div><label class="${LABEL}">Duration (months)</label><input name="months" type="number" min="1" value="1" required class="${INP}"></div>
+      <div><label class="${LABEL}">Price (₹)</label><input name="price" type="number" min="0" required placeholder="e.g. 1000" class="${INP}"></div>
+      <button class="${BTN}">Save plan</button>
+    </form>
+    ${PLANS.length === 0 ? `<button onclick="starterPlans()" class="${BTN_GREEN} w-full py-3">Add starter plans (Monthly, Quarterly, Half-Yearly, Yearly)</button>` : ''}
+    <div class="space-y-3">
+    ${PLANS.map(p => `
+      <div class="${CARD} flex items-center justify-between">
+        <div>
+          <p class="font-semibold text-slate-900">${esc(p.name)}</p>
+          <p class="text-xs text-slate-500">${p.months} month${p.months > 1 ? 's' : ''} · ${money(p.price)}</p>
+        </div>
+        <button onclick="delPlan('${p.id}')" class="${BTN_DANGER}">Delete</button>
+      </div>`).join('')}
+    </div>`);
+}
+
+async function addPlan(e) {
+  e.preventDefault();
+  const f = e.target;
+  const { error } = await sb.from('plans').insert({
+    gym_id: GYM.id, name: f.name.value.trim(), months: Number(f.months.value), price: Number(f.price.value)
+  });
+  if (error) return toast(error.message);
+  toast('Plan saved');
+  render();
+}
+
+async function starterPlans() {
+  const rows = [
+    { name: 'Monthly', months: 1, price: 1000 },
+    { name: 'Quarterly', months: 3, price: 2700 },
+    { name: 'Half-Yearly', months: 6, price: 5000 },
+    { name: 'Yearly', months: 12, price: 9000 }
+  ].map(r => ({ ...r, gym_id: GYM.id }));
+  const { error } = await sb.from('plans').insert(rows);
+  if (error) return toast(error.message);
+  toast('Starter plans added');
+  render();
+}
+
+async function delPlan(id) {
+  if (!confirm('Delete this plan? Members on it will keep their dates.')) return;
+  const { error } = await sb.from('plans').delete().eq('id', id);
+  if (error) return toast(error.message);
+  render();
+}
+
+// ---------- 7. SUPER ADMIN ----------
+async function viewAdmin() {
+  const [gyms, waiting] = await Promise.all([
+    get(sb.from('gyms').select('*').order('name')),
+    get(sb.from('profiles').select('id,email').is('gym_id', null).eq('role', 'owner'))
+  ]);
+
+  V(`
+    <form onsubmit="addGym(event)" class="${CARD} space-y-3">
+      <h2 class="${H2} !mb-0">Add a gym</h2>
+      <div><label class="${LABEL}">Gym name</label><input name="name" required placeholder="e.g. Iron Works Gym" class="${INP}"></div>
+      <div><label class="${LABEL}">Owner phone</label><input name="phone" placeholder="Optional" class="${INP}"></div>
+      <button class="${BTN}">Create gym</button>
+    </form>
+
+    <div class="${CARD}">
+      <div class="mb-2 flex items-center justify-between">
+        <h2 class="text-base font-semibold text-slate-900">Owners waiting for a gym</h2>
+        ${badge(waiting.length, 'bg-amber-50 text-amber-700 ring-amber-200')}
+      </div>
+      <div class="divide-y divide-slate-100">
+      ${waiting.map(o => `
+        <div class="space-y-2 py-3">
+          <p class="text-sm font-medium text-slate-900">${esc(o.email)}</p>
+          <select id="g-${o.id}" class="${INP}">
+            ${gyms.map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('')}
+          </select>
+          <button onclick="assignOwner('${o.id}')" class="${BTN_GREEN} w-full">Assign to this gym</button>
+        </div>`).join('') || '<p class="py-2 text-sm text-slate-500">No owners waiting.</p>'}
+      </div>
+    </div>
+
+    <div class="${CARD}">
+      <h2 class="${H2}">All gyms <span class="font-normal text-slate-500">(${gyms.length})</span></h2>
+      <div class="divide-y divide-slate-100">
+      ${gyms.map(g => `
+        <div class="py-3">
+          <p class="text-sm font-medium text-slate-900">${esc(g.name)}</p>
+          ${g.owner_phone ? `<p class="text-xs text-slate-500">${esc(g.owner_phone)}</p>` : ''}
+        </div>`).join('') || '<p class="py-2 text-sm text-slate-500">No gyms yet.</p>'}
+      </div>
+    </div>
+  `);
+}
+
+async function addGym(e) {
+  e.preventDefault();
+  const f = e.target;
+  const { error } = await sb.from('gyms').insert({ name: f.name.value.trim(), owner_phone: f.phone.value.trim() });
+  if (error) return toast(error.message);
+  toast('Gym created');
+  render();
+}
+
+async function assignOwner(userId) {
+  const gymId = $('#g-' + userId).value;
+  const { error } = await sb.from('profiles').update({ gym_id: gymId }).eq('id', userId);
+  if (error) return toast(error.message);
+  toast('Owner assigned');
+  render();
+}
+
+boot();
+</script>
+</body>
+</html>
